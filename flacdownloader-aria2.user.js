@@ -1,8 +1,8 @@
 // ==UserScript==
-// @author       lostars
 // @name         FlacDownloader → aria2
 // @namespace    flacdownloader.aria2
 // @version      0.6.14
+// @author       lostars
 // @description  flacdownloader aria2下载支持。不支持Deezer。
 // @match        https://flacdownloader.com/*
 // @match        https://www.flacdownloader.com/*
