@@ -1,4 +1,5 @@
 // ==UserScript==
+// @author       lostars
 // @name         FlacDownloader → aria2
 // @namespace    flacdownloader.aria2
 // @version      0.6.13
