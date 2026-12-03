@@ -2,7 +2,7 @@
 // @author       lostars
 // @name         FlacDownloader → aria2
 // @namespace    flacdownloader.aria2
-// @version      0.6.13
+// @version      0.6.14
 // @description  flacdownloader aria2下载支持。不支持Deezer。
 // @match        https://flacdownloader.com/*
 // @match        https://www.flacdownloader.com/*
@@ -42,7 +42,7 @@
   let lastPath=location.href, panel=null, job=null, rpcSeq=0;
   let albumCache=null, formatCache=null, scanTimer=0;
   const inserted = new Map();
-  const submitted = new Set();
+  const submitted = new Map();
   const escErr = e => String(e?.message || e).replace(/https?:\/\/\S+/gi,'[URL]');
 
   function endpoint(value) {
@@ -152,12 +152,56 @@
     const path=source==='tidal'?'/api/tidal/formats'+(t.lossless===false?'?lossless=0':''):`/api/qobuz/formats?${q}`;
     const promise=api(path).then(d=>{const f=(d.formats||[]).filter(x=>source==='tidal'?typeof x.id==='string'&&x.id.trim()&&typeof x.label==='string':[5,6,7,27].includes(Number(x.id)));if(!f.length)throw Error('没有可用音质');return f;}).catch(e=>{if(formatCache?.promise===promise)formatCache=null;throw e;});formatCache={url:key,promise};return promise;
   }
+  // Export only normalized music tags and artwork, never signed audio URLs or credentials.
+  function metadataRecord(t,a,d,body,out,gid,source){
+    const m=d.m&&typeof d.m==='object'?d.m:{};
+    const values=v=>[...new Set((Array.isArray(v)?v:[v]).filter(x=>typeof x==='string'||typeof x==='number').map(x=>String(x).trim()).filter(Boolean))];
+    const pick=(...v)=>v.find(x=>values(x).length)||'';
+    const num=v=>{const n=parseInt(v,10);return Number.isFinite(n)&&n>0?n:0;};
+    const pair=(v,total)=>num(v)?`${num(v)}${num(total)?'/'+num(total):''}`:'';
+    const tags={};const add=(k,v)=>{const x=values(v);if(x.length)tags[k]=x;};
+    const track=pick(m.track,t.trackNumber,body.trackNumber), trackTotal=pick(m.track_total,t.trackTotal,body.trackTotal,a?.tracksCount);
+    const disc=pick(m.disk,t.discNumber,body.discNumber), discTotal=pick(m.disk_total,t.discTotal,body.discTotal,a?.discCount);
+    add('TITLE',pick(m.title,t.title));add('ARTIST',pick(m.artists,m.artist,t.artists,t.artist));
+    add('ALBUM',pick(m.album,t.album,a?.title));add('ALBUMARTIST',pick(m.album_artist,t.albumArtist,a?.artist,m.artist,t.artist));
+    add('TRACKNUMBER',pair(track,trackTotal));add('TRACKTOTAL',num(trackTotal)||'');
+    add('DISCNUMBER',pair(disc,discTotal));add('DISCTOTAL',num(discTotal)||'');
+    add('DATE',pick(m.date,m.year,t.date,a?.date));add('LENGTH',num(pick(m.duration,body.duration))*1000||'');
+    add('BPM',num(pick(m.bpm,t.bpm))||'');
+    for(const [tag,k] of Object.entries({GENRE:'genre',PUBLISHER:'label',ISRC:'isrc',BARCODE:'barcode',COPYRIGHT:'copyright',COMPOSER:'composer',PRODUCER:'producer',WORK:'work'}))add(tag,pick(m[k],t[k],a?.[k]));
+    add('ITUNESADVISORY',(typeof m.explicit==='boolean'?m.explicit:!!t.explicit)?'1':'0');
+    add('SOURCE',pick(m.source,source));add('SOURCEID',pick(m.source_id,t.id));
+    return {file:out,gid,tags,coverUrl:pick(m.cover,body.cover,t.cover,a?.cover)};
+  }
+  async function metadataCover(value){
+    let url;try{url=new URL(value);if(url.protocol!=='https:'||url.username||url.password||!['static.qobuz.com','resources.tidal.com'].includes(url.hostname))return null;}catch{return null;}
+    const candidates=[url.href];if(/_(?:\d+|max|org)\.jpg$/i.test(url.pathname))for(const size of [600,300])candidates.push(url.href.replace(/_(?:\d+|max|org)\.jpg$/i,`_${size}.jpg`));
+    for(const candidate of [...new Set(candidates)]){
+      const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),10000);
+      try{const r=await fetch('/cover?url='+encodeURIComponent(candidate),{credentials:'same-origin',signal:controller.signal});if(!r.ok||Number(r.headers.get('Content-Length'))>12*1024*1024)continue;
+        const blob=await r.blob();if(blob.size<128||blob.size>12*1024*1024)continue;
+        const b=new Uint8Array(await blob.slice(0,8).arrayBuffer());const mime=b[0]===255&&b[1]===216&&b[2]===255?'image/jpeg':b[0]===137&&b[1]===80&&b[2]===78&&b[3]===71?'image/png':null;if(!mime)continue;
+        const data=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result).split(',')[1]);reader.onerror=reject;reader.readAsDataURL(blob);});return {mime,data};
+      }catch{}finally{clearTimeout(timer);}
+    }return null;
+  }
+  async function exportMetadata(records,album){
+    if(!records.length)return null;
+    const covers={},coverKeys=new Map(),tracks=[];let missing=0;
+    for(const r of records){let cover=null;if(r.coverUrl){if(!coverKeys.has(r.coverUrl)){const pic=await metadataCover(r.coverUrl);const key=pic?'cover'+(Object.keys(covers).length+1):null;if(key)covers[key]=pic;coverKeys.set(r.coverUrl,key);}cover=coverKeys.get(r.coverUrl);}
+      if(!cover)missing++;tracks.push({file:r.file,gid:r.gid,tags:r.tags,...(cover?{cover}:{})});}
+    const name=(album?albumName(album):records[0].file.replace(/\.[^.]+$/,''))+'.json';
+    const data={schema:'flacdownloader-metadata/v1',kind:album?'album':'single',name:name.slice(0,-5),tracks,covers};
+    const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)+'\n'],{type:'application/json'}));
+    const link=el('a');link.href=url;link.download=name;link.style.display='none';document.body.append(link);try{link.click();}finally{link.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);}
+    return {name,missing};
+  }
   async function pushTrack(t,a,format,settings,base){
     if(!t.url||t.streamable===false)throw Error('曲目不可用');
     const source=t.fdSource==='tidal'?'tidal':'qobuz';
     if(source==='tidal'&&(a||!tidalURL(t.url)))throw Error('无效 Tidal 单曲');
     const key=JSON.stringify([source,settings.endpoint,base,a?.id||'',t.id||t.url,format]);
-    if(submitted.has(key))return 'already';
+    if(submitted.has(key))return {already:true,record:submitted.get(key)};
     const token=await authorize();
     if(source==='tidal'){
       const body={url:t.url,id:t.id||'',title:t.title||'',artist:t.artist||'',album:t.album||'',cover:(t.cover||'').replace('/250x250-','/1000x1000-'),version:t.version||'',date:t.date||'',trackNumber:t.trackNumber||'',discNumber:t.discNumber||'',isrc:t.isrc||'',barcode:t.barcode||'',copyright:t.copyright||'',duration:Math.round((t.durationMs||0)/1000),explicit:!!t.explicit,formatId:String(format)};
@@ -166,9 +210,9 @@
       const url=tidalAudioURL(d.u);
       const ext=tidalExtension(d.n);
       if(/LOSSLESS|FLAC/i.test(format)&&ext!=='.flac')throw Error('Tidal 返回的文件格式与无损音质不一致');
-      const opts={out:filename(t,null,d.n,format),'allow-overwrite':'false','auto-file-renaming':'true',split:'1','max-connection-per-server':'1',continue:'false',referer:location.origin+'/','header':['Origin: '+location.origin]};
+      const opts={out:filename(t,null,d.n,format),'allow-overwrite':'false','auto-file-renaming':'false',split:'1','max-connection-per-server':'1',continue:'false',referer:location.origin+'/','header':['Origin: '+location.origin]};
       if(base)opts.dir=base;
-      const gid=await rpc('addUri',[[url],opts],settings);if(typeof gid!=='string'||!gid)throw Error('aria2 未返回任务 GID');submitted.add(key);return gid;
+      const gid=await rpc('addUri',[[url],opts],settings);if(typeof gid!=='string'||!gid)throw Error('aria2 未返回任务 GID');const record=metadataRecord(t,a,d,body,opts.out,gid,source);submitted.set(key,record);return {already:false,record};
     }
     const body={};for(const k of ['url','title','artist','album','cover','albumArtist','date','trackNumber','trackTotal','discNumber','discTotal','genre','label','isrc','copyright','composer','barcode','version','work'])body[k]=t[k]||'';
     if(a){body.album=body.album||a.title||'';body.albumArtist=body.albumArtist||a.artist||'';body.cover=body.cover||a.cover||'';body.date=body.date||a.date||'';body.fuente='album';}
@@ -176,9 +220,9 @@
     const d=await api('/qobuz-asset',body,{'X-DL-Token':token});
     const url=audioURL(d.u);
     if(d.n&&/\.(flac|mp3)$/i.test(d.n)&&!d.n.toLowerCase().endsWith(Number(format)===5?'.mp3':'.flac'))throw Error('返回的音频格式与所选音质不一致');
-    const opts={out:filename(t,a,d.n,format),'allow-overwrite':'false','auto-file-renaming':'true'};
+    const opts={out:filename(t,a,d.n,format),'allow-overwrite':'false','auto-file-renaming':'false'};
     if(base)opts.dir=a?joinDir(base,albumName(a)):base;
-    const gid=await rpc('addUri',[[url],opts],settings);if(typeof gid!=='string'||!gid)throw Error('aria2 未返回任务 GID');submitted.add(key);return gid;
+    const gid=await rpc('addUri',[[url],opts],settings);if(typeof gid!=='string'||!gid)throw Error('aria2 未返回任务 GID');const record=metadataRecord(t,a,d,body,opts.out,gid,source);submitted.set(key,record);return {already:false,record};
   }
   function el(tag,text,cls){const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e;}
   function btn(text,action,cls='fd-btn'){const b=el('button',text,cls);b.type='button';b.addEventListener('click',e=>{e.preventDefault();e.stopPropagation();Promise.resolve().then(action).catch(err=>notice(escErr(err),true));});return b;}
@@ -224,10 +268,11 @@
     const card=modal('aria2 · 专辑下载');card.append(el('p',albumName(album)));const root=loadConfig().dir;card.append(el('small',`保存目录：${root?joinDir(root,albumName(album)):'(aria2 默认目录) / '+albumName(album)}`));const select=qualityField(card,choices);
     const checks=[];if(album&&tracks.length>1){const row=el('div',null,'fd-actions');row.append(btn('全选',()=>checks.forEach(c=>{if(!c.disabled)c.checked=true;})),btn('全不选',()=>checks.forEach(c=>{c.checked=false;})));card.append(row);}
     const list=el('div',null,'fd-list');tracks.forEach(t=>{const l=el('label',null,'fd-track');const c=el('input');c.type='checkbox';c.disabled=t.streamable===false||!t.url;c.checked=!c.disabled;checks.push(c);l.append(c,el('span',`${album?`${t.trackNumber||''}. `:''}${t.title||'Untitled'}${c.disabled?'（不可用）':''}`));list.append(l);});card.append(list);
-    card.append(el('small','下载的源文件不包含元数据。'));
-    const actions=el('div',null,'fd-actions');card.append(actions);const log=status(card);const start=btn('推送到 aria2',async()=>{if(job)return;const picked=tracks.filter((_,i)=>checks[i].checked&&!checks[i].disabled);if(!picked.length){log('请至少选择一首歌',true);return;}const format=Number(select.value);if(!choices.some(f=>Number(f.id)===format))return;const settingsSnapshot=loadConfig();job={stop:false};const state=job;start.disabled=true;select.disabled=true;checks.forEach(c=>c.disabled=true);let ok=0,failed=0,skipped=0;const lines=[];const report=s=>log(`${s}\n${lines.slice(-12).join('\n')}`);try{
+    card.append(el('small','下载的源文件不包含元数据，提交后自动导出 JSON，请与专辑目录平级存放。'));
+    const actions=el('div',null,'fd-actions');card.append(actions);const log=status(card);const start=btn('推送到 aria2',async()=>{if(job)return;const picked=tracks.filter((_,i)=>checks[i].checked&&!checks[i].disabled);if(!picked.length){log('请至少选择一首歌',true);return;}const format=Number(select.value);if(!choices.some(f=>Number(f.id)===format))return;const settingsSnapshot=loadConfig();job={stop:false};const state=job;start.disabled=true;select.disabled=true;checks.forEach(c=>c.disabled=true);let ok=0,failed=0,skipped=0;const lines=[],records=[];const report=s=>log(`${s}\n${lines.slice(-12).join('\n')}`);try{
       report('检查 aria2 连接…');const opt=await rpc('getGlobalOption',[],settingsSnapshot);const base=settingsSnapshot.dir||opt.dir;if(album&&!base)throw Error('无法获取 aria2 默认目录，请在设置里填写');
-      for(let i=0;i<picked.length&&!state.stop;i++){const t=picked[i];report(`${i+1}/${picked.length} · ${t.title}`);try{const r=await pushTrack(t,album,format,settingsSnapshot,base);if(r==='already'){skipped++;lines.push(`跳过：${t.title}（本页已提交）`);}else{ok++;lines.push(`已提交：${t.title}`);}}catch(e){failed++;lines.push(`失败：${t.title} · ${escErr(e)}`);if(e.status===403||e.status===429||!e.status){state.stop=true;break;}}if(i+1<picked.length&&!state.stop)await sleep(1200);}
+      for(let i=0;i<picked.length&&!state.stop;i++){const t=picked[i];report(`${i+1}/${picked.length} · ${t.title}`);try{const r=await pushTrack(t,album,format,settingsSnapshot,base);if(r.record)records.push(r.record);if(r.already){skipped++;lines.push(`跳过：${t.title}（本页已提交）`);}else{ok++;lines.push(`已提交：${t.title}`);}}catch(e){failed++;lines.push(`失败：${t.title} · ${escErr(e)}`);if(e.status===403||e.status===429||!e.status){state.stop=true;break;}}if(i+1<picked.length&&!state.stop)await sleep(1200);}
+      if(records.length){report('正在导出元数据…');try{const meta=await exportMetadata(records,album);lines.push(`已请求保存：${meta.name}${meta.missing?'（'+meta.missing+' 首未取得封面）':''}`);}catch(e){lines.push(`元数据导出失败：${escErr(e)}（可重新点击提交导出）`);}}
       report(`${state.stop?'已停止':'提交结束'} · 成功 ${ok} / 失败 ${failed} / 跳过 ${skipped}`);
     }catch(e){log(escErr(e),true);}finally{job=null;start.disabled=false;select.disabled=false;checks.forEach((c,i)=>c.disabled=tracks[i].streamable===false||!tracks[i].url);}} ,'fd-btn fd-primary');actions.append(start,btn('停止后续提交',()=>{if(job)job.stop=true;}),btn('设置',settings));
   }
@@ -248,14 +293,14 @@
     const card=modal('aria2 · 单曲下载');
     card.append(el('p',`${t.artist?t.artist+' - ':''}${t.title||'单曲'}`));
     const select=qualityField(card,choices,t.fdSource==='tidal'?'tidal':'qobuz');
-    card.append(el('small','下载的源文件不包含元数据。'));
+    card.append(el('small','下载的源文件不包含元数据，提交后自动导出 JSON。'));
     const actions=el('div',null,'fd-actions');card.append(actions);const log=status(card);
     const run=async()=>{
       if(job)return;
       const format=t.fdSource==='tidal'?select.value:Number(select.value);if(!choices.some(f=>String(f.id)===String(format)))return;
       start.disabled=select.disabled=true;log(`正在提交… · ${t.title||'单曲'}`);
       let ok=0,failed=0,skipped=0,line='';
-      try{const gid=await submitSingle(t,format);if(gid==='already'){skipped++;line=`跳过：${t.title||'单曲'}（本页已提交）`;}else{ok++;line=`已提交：${t.title||'单曲'}`;}}
+      try{const result=await submitSingle(t,format);if(result.already){skipped++;line=`跳过：${t.title||'单曲'}（本页已提交）`;}else{ok++;line=`已提交：${t.title||'单曲'}`;}if(result.record){log('正在导出元数据…');try{const meta=await exportMetadata([result.record],null);line+=`\n已请求保存：${meta.name}${meta.missing?'（未取得封面）':''}`;}catch(e){line+=`\n元数据导出失败：${escErr(e)}（可重新点击提交导出）`;}}}
       catch(e){failed++;line=`失败：${t.title||'单曲'} · ${escErr(e)}`;}
       finally{log(`提交结束 · 成功 ${ok} / 失败 ${failed} / 跳过 ${skipped}\n${line}`,failed>0);start.disabled=select.disabled=false;}
     };
@@ -384,8 +429,8 @@
   function coverIdentity(value){try{const u=new URL(value,location.origin);return u.hostname+u.pathname.replace(/_(?:\d+|max|org)\.jpg$/i,'.jpg');}catch{return '';}}
   function matchesAlbumCard(a,info){
     return /^[a-z0-9]+$/i.test(String(a.id||''))&&normalized(a.title)===info.title&&normalized(a.artist)===info.artist&&
-      (!info.year||String(a.year||'')===info.year)&&(!info.count||Number(a.tracksCount)===info.count)&&
-      (!info.cover||!a.cover||coverIdentity(info.cover)===coverIdentity(a.cover));
+        (!info.year||String(a.year||'')===info.year)&&(!info.count||Number(a.tracksCount)===info.count)&&
+        (!info.cover||!a.cover||coverIdentity(info.cover)===coverIdentity(a.cover));
   }
   // Cache only the visible search pages, for version and audio specification display.
   let albumVersionSearch=null;
